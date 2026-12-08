@@ -1429,6 +1429,19 @@ def phase_linker_setup(linker_args):  # ruff: ignore[complex-structure, too-many
     settings.FILESYSTEM = 1
     settings.SYSCALLS_REQUIRE_FILESYSTEM = 0
     add_system_js_lib('libwasmfs.js')
+    legacy_js_fs_libs = {'libidbfs.js', 'libworkerfs.js', 'libproxyfs.js', 'libwasmfs_js_fs.js'}
+    linked_legacy_libs = {
+      'lib' + arg.removeprefix('-l') for arg in linker_args if arg.startswith('-l')
+    } | {
+      os.path.basename(arg.split('=', 1)[1]) for arg in linker_args if arg.startswith('--js-library=')
+    } | {
+      os.path.basename(lib) for lib in settings.JS_LIBRARIES
+    }
+    if linked_legacy_libs & legacy_js_fs_libs:
+      settings.FORCE_FILESYSTEM = 1
+      add_system_js_lib('libwasmfs_js_fs.js')
+      if 'libidbfs.js' in linked_legacy_libs:
+        add_system_js_lib('libmemfs.js')
     if settings.ASSERTIONS:
       # used in assertion checks for unflushed content
       settings.REQUIRED_EXPORTS += ['wasmfs_flush']

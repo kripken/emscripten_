@@ -5,7 +5,15 @@
  */
 
 addToLibrary({
+#if WASMFS
+  $MEMFS__deps: ['wasmfs_create_memory_backend'],
+#endif
   $MEMFS: {
+#if WASMFS
+    createBackend(opts) {
+      return _wasmfs_create_memory_backend();
+    },
+#endif
     ops_table: null,
     mount(mount) {
       return MEMFS.createNode(null, '/', S_IFDIR | S_IRWXUGO, 0);

@@ -3,6 +3,7 @@
 // University of Illinois/NCSA Open Source License.  Both these licenses can be
 // found in the LICENSE file.
 
+#include <cmath>
 #include <dirent.h>
 #include <unistd.h>
 #include <emscripten/wasmfs.h>
@@ -63,11 +64,14 @@ int _wasmfs_read_file(const char* path, uint8_t** out_buf, off_t* out_size) {
 }
 
 // Writes to a file, possibly creating it, and returns the number of bytes
-// written successfully. If the file already exists, appends to it.
-int _wasmfs_write_file(const char* pathname, const uint8_t* data, size_t data_size) {
+// written successfully or a negative error code.
+int _wasmfs_write_file(const char* pathname,
+                       const uint8_t* data,
+                       size_t data_size,
+                       int flags) {
   auto parsedParent = path::parseParent(pathname);
   if (parsedParent.getError()) {
-    return 0;
+    return parsedParent.getError();
   }
   auto& [parent, childNameView] = parsedParent.getParentChild();
   std::string childName(childNameView);
@@ -77,11 +81,14 @@ int _wasmfs_write_file(const char* pathname, const uint8_t* data, size_t data_si
     auto lockedParent = parent->locked();
     child = lockedParent.getChild(childName);
     if (!child) {
+      if (!(flags & O_CREAT)) {
+        return -ENOENT;
+      }
       // Lookup failed; try creating the file.
       child = lockedParent.insertDataFile(childName, 0777);
       if (!child) {
         // File creation failed; nothing else to do.
-        return 0;
+        return -EIO;
       }
     }
   }
@@ -89,29 +96,38 @@ int _wasmfs_write_file(const char* pathname, const uint8_t* data, size_t data_si
   auto dataFile = child->dynCast<DataFile>();
   if (!dataFile) {
     // There is something here but it isn't a data file.
-    return 0;
+    return -EISDIR;
   }
 
   auto lockedFile = dataFile->locked();
   int err = lockedFile.open(O_WRONLY);
   if (err < 0) {
-    emscripten_err("Fatal error in FS.writeFile");
-    abort();
+    return err;
   }
 
-  auto offset = lockedFile.getSize();
-  auto result = lockedFile.write(data, data_size, offset);
-  if (result != __WASI_ERRNO_SUCCESS) {
-    return 0;
+  if (flags & O_TRUNC) {
+    err = lockedFile.setSize(0);
+    if (err < 0) {
+      (void)lockedFile.close();
+      return err;
+    }
   }
+
+  off_t offset = (flags & O_APPEND) ? lockedFile.getSize() : 0;
+  auto result = lockedFile.write(data, data_size, offset);
+  if (result < 0) {
+    (void)lockedFile.close();
+    return result;
+  }
+
+  lockedFile.updateMTime();
 
   err = lockedFile.close();
   if (err < 0) {
-    emscripten_err("Fatal error in FS.writeFile");
-    abort();
+    return err;
   }
 
-  return data_size;
+  return result;
 }
 
 int _wasmfs_mkdir(const char* path, mode_t mode) {
@@ -248,12 +264,24 @@ int _wasmfs_munmap(void* addr, size_t length) {
   return __syscall_munmap(addr, length);
 }
 
+static timespec ms_to_timespec_i64(double ms) {
+  int64_t ms_i64 = (int64_t)std::floor(ms);
+  int64_t sec = ms_i64 / 1000;
+  int64_t rem = ms_i64 % 1000;
+  if (rem < 0) {
+    rem += 1000;
+    sec -= 1;
+  }
+  timespec ts;
+  ts.tv_sec = sec;
+  ts.tv_nsec = rem * 1000000;
+  return ts;
+}
+
 int _wasmfs_utime(const char* path, double atime_ms, double mtime_ms) {
   struct timespec times[2];
-  times[0].tv_sec = (long)atime_ms / 1000;
-  times[0].tv_nsec = ((long)atime_ms % 1000) * 1000000;
-  times[1].tv_sec = (long)mtime_ms / 1000;
-  times[1].tv_nsec = ((long)mtime_ms % 1000) * 1000000;
+  times[0] = ms_to_timespec_i64(atime_ms);
+  times[1] = ms_to_timespec_i64(mtime_ms);
 
   return __syscall_utimensat(AT_FDCWD, path, times, 0);
 }

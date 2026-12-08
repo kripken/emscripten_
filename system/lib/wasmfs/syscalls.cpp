@@ -1201,12 +1201,7 @@ int __syscall_utimensat(int dirfd,
   }
 
   auto locked = parsed.getFile()->locked();
-  if (aTime != INFINITY) {
-    locked.setATime(aTime);
-  }
-  if (mTime != INFINITY) {
-    locked.setMTime(mTime);
-  }
+  locked.setTimes(aTime, mTime);
 
   return 0;
 }

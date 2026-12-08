@@ -42,6 +42,9 @@ addToLibrary({
         }
       }
       function startPersist() {
+#if EXIT_RUNTIME
+        if (runtimeExited) return;
+#endif
         mount.idbPersistState = 'idb'; // Mark that we are currently running a sync operation
         IDBFS.onAutoPersistStateChanged?.(true);
         IDBFS.syncfs(mount, /*populate:*/false, onPersistComplete);
@@ -405,7 +408,3 @@ addToLibrary({
     }
   }
 });
-
-if (WASMFS) {
-  error('using -lidbfs is not currently supported in WasmFS.');
-}

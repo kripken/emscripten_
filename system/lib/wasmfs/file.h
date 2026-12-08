@@ -9,6 +9,7 @@
 
 #include "support.h"
 #include <cassert>
+#include <cmath>
 #include <emscripten.h>
 #include <emscripten/html5.h>
 #include <fcntl.h>
@@ -131,6 +132,27 @@ protected:
   double atime; // Time when the content was last accessed, in ms.
   double mtime; // Time when the file content was last modified, in ms.
   double ctime; // Time when the file node was last modified, in ms.
+
+  virtual mode_t getMode() { return mode; }
+  virtual void setMode(mode_t newMode) {
+    // The type bits can never be changed (whether something is a file or a
+    // directory, for example).
+    mode = (mode & S_IFMT) | (newMode & ~S_IFMT);
+  }
+  virtual double getATime() { return atime; }
+  virtual void setATime(double time) { atime = time; }
+  virtual double getMTime() { return mtime; }
+  virtual void setMTime(double time) { mtime = time; }
+  virtual double getCTime() { return ctime; }
+  virtual void setCTime(double time) { ctime = time; }
+  virtual void setTimes(double newATime, double newMTime) {
+    if (newATime != INFINITY) {
+      setATime(newATime);
+    }
+    if (newMTime != INFINITY) {
+      setMTime(newMTime);
+    }
+  }
 
   // Reference to parent of current file node. This can be used to
   // traverse up the directory tree. A weak_ptr ensures that the ref
@@ -333,35 +355,22 @@ public:
     : lock(file->mutex, std::defer_lock), file(file) {}
   off_t getSize() { return file->getSize(); }
   short poll(oflags_t flags) { return file->poll(flags); }
-  mode_t getMode() { return file->mode; }
-  void setMode(mode_t mode) {
-    // The type bits can never be changed (whether something is a file or a
-    // directory, for example).
-    file->mode = (file->mode & S_IFMT) | (mode & ~S_IFMT);
-  }
-  double getCTime() {
-    return file->ctime;
-  }
-  void setCTime(double time) { file->ctime = time; }
+  mode_t getMode() { return file->getMode(); }
+  void setMode(mode_t mode) { file->setMode(mode); }
+  double getCTime() { return file->getCTime(); }
+  void setCTime(double time) { file->setCTime(time); }
   // updateCTime() updates the ctime to the current time.
-  void updateCTime() {
-    file->ctime = emscripten_date_now();
-  }
-  double getMTime() {
-    return file->mtime;
-  }
-  void setMTime(double time) { file->mtime = time; }
+  void updateCTime() { file->setCTime(emscripten_date_now()); }
+  double getMTime() { return file->getMTime(); }
+  void setMTime(double time) { file->setMTime(time); }
   // updateMTime() updates the mtime to the current time.
-  void updateMTime() {
-    file->mtime = emscripten_date_now();
-  }
-  double getATime() {
-    return file->atime;
-  }
-  void setATime(double time) { file->atime = time; }
+  void updateMTime() { file->setMTime(emscripten_date_now()); }
+  double getATime() { return file->getATime(); }
+  void setATime(double time) { file->setATime(time); }
   // updateATime() updates the atime to the current time.
-  void updateATime() {
-    file->atime = emscripten_date_now();
+  void updateATime() { file->setATime(emscripten_date_now()); }
+  void setTimes(double newATime, double newMTime) {
+    file->setTimes(newATime, newMTime);
   }
 
   // Note: parent.lock() creates a new shared_ptr to the same Directory

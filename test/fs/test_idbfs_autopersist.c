@@ -105,7 +105,9 @@ void test_case_symlink(void) {
 
       // Verify value returned by readlink
       char buf[256];
-      readlink("/working1/symlink", buf, 256);
+      ssize_t len = readlink("/working1/symlink", buf, sizeof(buf) - 1);
+      assert(len >= 0);
+      buf[len] = '\0';
       printf("readlink => %s\n", buf);
       assert(strcmp("/working1/file", buf) == 0);
       break;

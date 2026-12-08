@@ -9,12 +9,14 @@ addToLibrary({
   // Include FS even when it is not referenced by compiled code.
   $FS__force: true,
 #endif
+#if !LibraryManager.has('libmemfs.js')
   $MEMFS__deps: ['wasmfs_create_memory_backend'],
   $MEMFS: {
     createBackend(opts) {
       return _wasmfs_create_memory_backend();
     }
   },
+#endif
   $wasmFSPreloadedFiles: [],
   $wasmFSPreloadedDirs: [],
   // We must note when preloading has been "flushed", that is, the time at which
@@ -46,6 +48,15 @@ addToLibrary({
 #endif
 #if LibraryManager.has('libfetchfs.js')
     '$FETCHFS',
+#endif
+#if LibraryManager.has('libidbfs.js')
+    '$IDBFS',
+#endif
+#if LibraryManager.has('libworkerfs.js')
+    '$WORKERFS',
+#endif
+#if LibraryManager.has('libproxyfs.js')
+    '$PROXYFS',
 #endif
     'malloc',
     'free',
@@ -194,7 +205,7 @@ addToLibrary({
       _free(dataBuffer);
       return FS.handleError(bytesRead);
     },
-    writeFile: (path, data) => FS_writeFile(path, data),
+    writeFile: (path, data, opts) => FS.handleError(FS_writeFile(path, data, opts)),
     mmap: (stream, length, offset, prot, flags) => {
       var buf = FS.handleError(__wasmfs_mmap(length, prot, flags, stream.fd, {{{ splitI64('offset') }}}));
       return { ptr: buf, allocated: true };
@@ -210,9 +221,9 @@ addToLibrary({
     munmap: (addr, length) => (
       FS.handleError(__wasmfs_munmap(addr, length))
     ),
-    symlink: (target, linkpath) => withStackSave(() => (
+    symlink: (target, linkpath) => FS.handleError(withStackSave(() => (
       __wasmfs_symlink(stringToUTF8OnStack(target), stringToUTF8OnStack(linkpath))
-    )),
+    ))),
     readlink(path) {
       return withStackSave(() => {
         var bufPtr = stackAlloc({{{ POINTER_SIZE }}});
@@ -233,9 +244,9 @@ addToLibrary({
           size: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_size, 'i53') }}},
           blksize: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_blksize, 'i32') }}},
           blocks: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_blocks, 'i32') }}},
-          atime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_atim.tv_sec, 'i53') }}},
-          mtime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_mtim.tv_sec, 'i53') }}},
-          ctime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_ctim.tv_sec, 'i53') }}},
+          atime: new Date({{{ makeGetValue('statBuf', C_STRUCTS.stat.st_atim.tv_sec, 'i53') }}} * 1000 + Math.floor({{{ makeGetValue('statBuf', C_STRUCTS.stat.st_atim.tv_nsec, 'i32') }}} / 1e6)),
+          mtime: new Date({{{ makeGetValue('statBuf', C_STRUCTS.stat.st_mtim.tv_sec, 'i53') }}} * 1000 + Math.floor({{{ makeGetValue('statBuf', C_STRUCTS.stat.st_mtim.tv_nsec, 'i32') }}} / 1e6)),
+          ctime: new Date({{{ makeGetValue('statBuf', C_STRUCTS.stat.st_ctim.tv_sec, 'i53') }}} * 1000 + Math.floor({{{ makeGetValue('statBuf', C_STRUCTS.stat.st_ctim.tv_nsec, 'i32') }}} / 1e6)),
           ino: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_ino, 'u53') }}}
       }
     },
@@ -302,13 +313,28 @@ addToLibrary({
         throw type;
       }
 #endif
+#if LibraryManager.has('libwasmfs_js_fs.js')
+      if (!type.createBackend && type.mount) {
+        return wasmfsJSFSMount(type, opts, mountpoint);
+      }
+#endif
       var backendPointer = type.createBackend(opts);
       return FS.handleError(withStackSave(() => __wasmfs_mount(stringToUTF8OnStack(mountpoint), backendPointer)));
     },
-    unmount: (mountpoint) => (
-      FS.handleError(withStackSave(() => _wasmfs_unmount(stringToUTF8OnStack(mountpoint))))
-    ),
-    // TODO: lookup
+    unmount: (mountpoint) => {
+      var res = FS.handleError(withStackSave(() => _wasmfs_unmount(stringToUTF8OnStack(mountpoint))));
+#if LibraryManager.has('libwasmfs_js_fs.js')
+      wasmfsJSFSUnmount(mountpoint);
+#endif
+      return res;
+    },
+    isFile: (mode) => (mode & S_IFMT) === S_IFREG,
+    isDir: (mode) => (mode & S_IFMT) === S_IFDIR,
+    isLink: (mode) => (mode & S_IFMT) === S_IFLNK,
+    isChrdev: (mode) => (mode & S_IFMT) === S_IFCHR,
+    isBlkdev: (mode) => (mode & S_IFMT) === S_IFBLK,
+    isFIFO: (mode) => (mode & S_IFMT) === S_IFIFO,
+    isSocket: (mode) => (mode & S_IFSOCK) === S_IFSOCK,
     mknod: (path, mode, dev) => FS_mknod(path, mode, dev),
     makedev: (ma, mi) => ((ma) << 8 | (mi)),
     registerDevice(dev, ops) {
@@ -417,10 +443,127 @@ addToLibrary({
         return __wasmfs_rename(oldPathBuffer, newPathBuffer);
       }));
     },
-    // TODO: syncfs
     llseek(stream, offset, whence) {
       return FS.handleError(__wasmfs_llseek(stream.fd, {{{ splitI64('offset') }}}, whence));
-    }
+    },
+#if LibraryManager.has('libwasmfs_js_fs.js')
+    nextInode: 1,
+    nameTable: [],
+    syncFSRequests: 0,
+    chrdev_stream_ops: {},
+    FSNode: class {
+      node_ops = {};
+      stream_ops = {};
+      readMode = S_IRUGO | S_IXUGO;
+      writeMode = S_IWUGO;
+      mounted = null;
+      constructor(parent, name, mode, rdev) {
+        if (!parent) {
+          parent = this;
+        }
+        this.parent = parent;
+        this.mount = parent.mount;
+        this.id = FS.nextInode++;
+        this.name = name;
+        this.mode = mode;
+        this.rdev = rdev;
+        this.atime = this.mtime = this.ctime = Date.now();
+      }
+      get read() {
+        return (this.mode & this.readMode) === this.readMode;
+      }
+      set read(val) {
+        val ? this.mode |= this.readMode : this.mode &= ~this.readMode;
+      }
+      get write() {
+        return (this.mode & this.writeMode) === this.writeMode;
+      }
+      set write(val) {
+        val ? this.mode |= this.writeMode : this.mode &= ~this.writeMode;
+      }
+      get isFolder() {
+        return FS.isDir(this.mode);
+      }
+      get isDevice() {
+        return FS.isChrdev(this.mode);
+      }
+    },
+    hashName(parentid, name) {
+      var hash = 0;
+#if CASE_INSENSITIVE_FS
+      name = name.toLowerCase();
+#endif
+      for (var i = 0; i < name.length; i++) {
+        hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
+      }
+      return ((parentid + hash) >>> 0) & 4095;
+    },
+    hashAddNode(node) {
+      var hash = FS.hashName(node.parent.id, node.name);
+      node.name_next = FS.nameTable[hash];
+      FS.nameTable[hash] = node;
+    },
+    hashRemoveNode(node) {
+      var hash = FS.hashName(node.parent.id, node.name);
+      if (FS.nameTable[hash] === node) {
+        FS.nameTable[hash] = node.name_next;
+      } else {
+        var current = FS.nameTable[hash];
+        while (current) {
+          if (current.name_next === node) {
+            current.name_next = node.name_next;
+            break;
+          }
+          current = current.name_next;
+        }
+      }
+    },
+    createNode(parent, name, mode, rdev = undefined) {
+      var node = new FS.FSNode(parent, name, mode, rdev);
+      FS.hashAddNode(node);
+      return node;
+    },
+    destroyNode(node) {
+      FS.hashRemoveNode(node);
+    },
+    lookupNode(parent, name) {
+      if (!FS.isDir(parent.mode)) {
+        throw new FS.ErrnoError(ENOTDIR);
+      }
+      if (!parent.node_ops.lookup) {
+        throw new FS.ErrnoError(EACCES);
+      }
+      var hash = FS.hashName(parent.id, name);
+#if CASE_INSENSITIVE_FS
+      name = name.toLowerCase();
+#endif
+      for (var node = FS.nameTable[hash]; node; node = node.name_next) {
+        var nodeName = node.name;
+#if CASE_INSENSITIVE_FS
+        nodeName = nodeName.toLowerCase();
+#endif
+        if (node.parent.id === parent.id && nodeName === name) {
+          return node;
+        }
+      }
+      return parent.node_ops.lookup(parent, name);
+    },
+    isRoot: (node) => node === node.parent,
+    getPath(node) {
+      var path;
+      while (true) {
+        if (FS.isRoot(node)) {
+          var mount = node.mount.mountpoint;
+          if (!path) return mount;
+          return mount[mount.length - 1] !== '/' ? `${mount}/${path}` : mount + path;
+        }
+        path = path ? `${node.name}/${path}` : node.name;
+        node = node.parent;
+      }
+    },
+    lookupPath: (path, opts) => wasmfsJSFSLookupPath(path, opts),
+    syncfs: (populate, callback) => wasmfsJSFSSyncFS(populate, callback),
+#endif
     // TODO: ioctl
 
 #endif
@@ -473,7 +616,7 @@ addToLibrary({
   },
 
   $FS_writeFile__deps: ['_wasmfs_write_file', 'malloc', 'free'],
-  $FS_writeFile: (path, data) => {
+  $FS_writeFile: (path, data, opts = {}) => {
     var sp = stackSave();
     var pathBuffer = stringToUTF8OnStack(path);
     data = FS_fileDataToTypedArray(data);
@@ -483,7 +626,8 @@ addToLibrary({
     assert(dataBuffer);
 #endif
     HEAPU8.set(data, dataBuffer);
-    var ret = __wasmfs_write_file(pathBuffer, dataBuffer, len);
+    var flags = FS_modeStringToFlags(opts.flags ?? (O_TRUNC | O_CREAT | O_WRONLY));
+    var ret = __wasmfs_write_file(pathBuffer, dataBuffer, len, flags);
     _free(dataBuffer);
     stackRestore(sp);
     return ret;
@@ -516,10 +660,10 @@ addToLibrary({
   },
 
   $FS_unlink__deps: ['_wasmfs_unlink'],
-  $FS_unlink: (path) => withStackSave(() => {
+  $FS_unlink: (path) => FS.handleError(withStackSave(() => {
     var buffer = stringToUTF8OnStack(path);
     return __wasmfs_unlink(buffer);
-  }),
+  })),
 
   // Wasm access calls.
 
